@@ -29,6 +29,9 @@ Item {
   readonly property string pinnedUrl: "https://github.com/pandaind/panda-dl/releases/download/v1.0.8/panda-dl"
   readonly property string pinnedSha256: "cbfe3aa93d03a4551ac493291ad38a02fa7765147ea8f2cc335d167e47636d5c"
 
+  readonly property int statusTimeoutSec: 5
+  readonly property int statusMaxBytes: 1048576
+
   signal statusUpdated()
 
   // Polling Timer
@@ -42,23 +45,38 @@ Item {
 
   function refresh() {
     if (statusProcess.running) return
-    statusProcess.command = ["sh", "-c", root.binaryPath + " status"]
+    // Bound the backend: a hard deadline (timeout) and a producer-side byte cap
+    // (head -c), so a stalled or runaway `status` can't block refresh or grow
+    // the shell's memory.
+    statusProcess.command = ["sh", "-c",
+      "timeout -k 1 " + root.statusTimeoutSec + " " + root.binaryPath + " status" +
+      " | head -c " + root.statusMaxBytes]
     statusProcess.running = true
   }
 
   Process {
     id: statusProcess
     property string buffer: ""
+    property bool overflow: false
 
     stdout: SplitParser {
       splitMarker: "\n"
       onRead: function(line) {
+        // Defense in depth: never accumulate past the cap, even if the
+        // shell-side limit were bypassed.
+        if (statusProcess.buffer.length + line.length > root.statusMaxBytes) {
+          statusProcess.overflow = true
+          return
+        }
         statusProcess.buffer += line
       }
     }
 
     onExited: function(code) {
-      if (code === 0 && statusProcess.buffer.trim().length > 0) {
+      if (statusProcess.overflow || statusProcess.buffer.length >= root.statusMaxBytes) {
+        root.running = false
+        root.lastError = "panda-dl status output too large"
+      } else if (code === 0 && statusProcess.buffer.trim().length > 0) {
         var parsed = Model.parseStatus(statusProcess.buffer)
         if (parsed.ok) {
           root.running = true
@@ -73,6 +91,7 @@ Item {
         root.running = false
       }
       statusProcess.buffer = ""
+      statusProcess.overflow = false
     }
   }
 
